@@ -1,0 +1,114 @@
+# Upload Flo OS iOS to TestFlight from this public repo's unlimited
+# Actions minutes. Source stays in private BillionaireByram/flo-os.
+# Secrets live in this repo, never in the workflow file.
+name: TestFlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "flo-os branch, tag, or SHA"
+        required: false
+        default: "BillionaireByram/room-profiles"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight
+  cancel-in-progress: false
+
+jobs:
+  ios:
+    name: archive + TestFlight
+    # Apple rejects TestFlight uploads built with the iOS 18 SDK.
+    # macos-15 runners still ship Xcode 16.4. macos-26 has Xcode 26 / iOS 26 SDK.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: BillionaireByram/flo-os
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.FLO_OS_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Show Xcode
+        run: |
+          ls /Applications | grep -i xcode || true
+          xcodebuild -version
+          xcodebuild -showsdks | head -40
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Install App Store Connect API key
+        env:
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+        run: |
+          mkdir -p "$HOME/private_keys"
+          printf '%s\n' "$APP_STORE_CONNECT_API_KEY" > "$HOME/private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          chmod 600 "$HOME/private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+
+      - name: Import Apple Distribution certificate
+        env:
+          DIST_CERT_P12: ${{ secrets.DIST_CERT_P12 }}
+          DIST_CERT_P12_PASSWORD: ${{ secrets.DIST_CERT_P12_PASSWORD }}
+        run: |
+          cert="$RUNNER_TEMP/dist.p12"
+          keychain="$RUNNER_TEMP/flo-os-signing.keychain-db"
+          echo "$DIST_CERT_P12" | base64 --decode > "$cert"
+          security create-keychain -p "$DIST_CERT_P12_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$DIST_CERT_P12_PASSWORD" "$keychain"
+          security import "$cert" -P "$DIST_CERT_P12_PASSWORD" -A -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$DIST_CERT_P12_PASSWORD" "$keychain"
+          security list-keychain -d user -s "$keychain"
+
+      - name: Install App Store provisioning profiles
+        env:
+          PROVISION_APP: ${{ secrets.PROVISION_APP }}
+          PROVISION_WIDGET: ${{ secrets.PROVISION_WIDGET }}
+        run: |
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$PROVISION_APP" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/998b80c0-1ec7-4c57-9fe6-5066ba69dc23.mobileprovision"
+          echo "$PROVISION_WIDGET" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/9e97022b-f630-4df6-b71e-c7fef245c111.mobileprovision"
+
+      - name: Archive
+        working-directory: ios
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          xcodebuild archive \
+            -project OpenFloCompanion.xcodeproj \
+            -scheme OpenFloCompanion \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/FloOS.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$HOME/private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8" \
+            -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID" \
+            DEVELOPMENT_TEAM=3QY32US668
+
+      - name: Upload to App Store Connect
+        working-directory: ios
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/FloOS.xcarchive" \
+            -exportOptionsPlist ExportOptions.plist \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$HOME/private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8" \
+            -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
